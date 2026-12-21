@@ -1,9 +1,14 @@
 import re, time
+import numpy as np
 from itertools import combinations, product
 from pathlib import Path
 import pandas as pd
 from nba_api.stats.endpoints import playbyplayv3, boxscoretraditionalv3
 
+COLS = ["pts_for", "pts_against",
+        "f_fga", "a_fga", "f_fta", "a_fta",
+        "f_oreb", "a_oreb", "f_tov", "a_tov"]
+DIFFS = {}
 SPURS_ID = 1610612759
 LIVE = {"Made Shot", "Missed Shot", "Rebound", "Turnover", "Foul", "Jump Ball"}
 DATA = Path("data")
@@ -46,10 +51,9 @@ def replay(pbp, starters, player_in):
                 key = foul_on
             else:
                 key = frozenset(on)
-            s = stats.setdefault(key, [0, 0, 0])
+            s = stats.setdefault(key, np.zeros(1 + len(COLS)))
             s[0] += prev - now
-            s[1] += r.pts_for
-            s[2] += r.pts_against
+            s[1:] += [getattr(r, c) for c in COLS]
             prev = now
             if r.actionType == "Substitution" and r.teamId == SPURS_ID:
                 pending.append((r.personId, player_in(r.description)))
@@ -87,6 +91,32 @@ def build_game(game_id):
     ours = pbp["teamId"] == SPURS_ID
     pbp["pts_for"] = points.where(ours, 0)
     pbp["pts_against"] = points.where(~ours, 0)
+    ft_made = ft
+    desc = pbp["description"].fillna("")
+    # team-level events (teamId 0) belong to the Spurs if the text says so
+    ours_ev = ours | ((pbp["teamId"] == 0) & desc.str.lower().str.startswith("spurs"))
+
+    miss = (pbp["actionType"] == "Missed Shot") | (
+        (pbp["actionType"] == "Free Throw") & ~ft_made)
+    last_miss_ours = pd.Series(np.where(miss, ours, np.nan), index=pbp.index).ffill()
+    reb = pbp["actionType"] == "Rebound"
+    prev_desc = desc.shift().fillna("")
+    dead_ball = prev_desc.str.startswith("MISS") & prev_desc.str.contains(
+        r"Free Throw (?:1 of 2|1 of 3|2 of 3)")
+    prev_desc = desc.shift().fillna("")
+    dead_ball = prev_desc.str.startswith("MISS") & prev_desc.str.contains(
+        r"Free Throw (?:1 of 2|1 of 3|2 of 3)")
+    oreb = reb & ~dead_ball & (ours_ev.astype(float) == last_miss_ours)
+
+    events = {
+        "fga": (pbp["actionType"].isin(["Made Shot", "Missed Shot"]), ours),
+        "fta": (pbp["actionType"] == "Free Throw", ours),
+        "oreb": (oreb, ours_ev),
+        "tov": (pbp["actionType"] == "Turnover", ours_ev),
+    }
+    for name, (mask, side) in events.items():
+        pbp["f_" + name] = (mask & side).astype(int)
+        pbp["a_" + name] = (mask & ~side).astype(int)
 
     # possible starting fives for each period
     periods, options = [], []
@@ -120,10 +150,23 @@ def build_game(game_id):
         problems.append("Opponent total points do not match")
 
     last = dict(zip(spurs["personId"], spurs["familyName"]))
+    mine = box[box["teamId"] == SPURS_ID]
+    theirs = box[box["teamId"] != SPURS_ID]
+    diffs = {}
+    for name, col in [("fga", "fieldGoalsAttempted"), ("fta", "freeThrowsAttempted"),
+                      ("oreb", "reboundsOffensive"), ("tov", "turnovers")]:
+        diffs["f_" + name] = int(pbp["f_" + name].sum() - mine[col].sum())
+        diffs["a_" + name] = int(pbp["a_" + name].sum() - theirs[col].sum())
+    DIFFS[game_id] = diffs
+    for k in ["f_fga", "a_fga", "f_fta", "a_fta"]:
+        if diffs[k] != 0:
+            problems.append(f"{k} off by {diffs[k]}")
+
+    last = dict(zip(spurs["personId"], spurs["familyName"]))
     out = pd.DataFrame([
         {"game_id": game_id,
          "lineup": ", ".join(sorted(last[p] for p in k)),
-         "seconds": v[0], "pts_for": v[1], "pts_against": v[2]}
+         "seconds": v[0], **dict(zip(COLS, v[1:]))}
         for k, v in stats.items()
     ])
     return out, problems
