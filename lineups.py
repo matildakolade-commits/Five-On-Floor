@@ -195,6 +195,7 @@ def build_game(game_id, team_id=SPURS_ID):
     out = pd.DataFrame([
         {"game_id": game_id,
          "lineup": ", ".join(sorted(last[p] for p in k)),
+         "ids": "-".join(str(p) for p in sorted(k)),
          "seconds": v[0], **dict(zip(COLS, v[1:]))}
         for k, v in stats.items()
     ])
