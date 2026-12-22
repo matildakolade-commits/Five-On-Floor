@@ -1,16 +1,21 @@
 import re, time
 import numpy as np
-from itertools import combinations, product
+from itertools import combinations, product, islice
 from pathlib import Path
 import pandas as pd
 from nba_api.stats.endpoints import playbyplayv3, boxscoretraditionalv3
+from nba_api.stats.static import teams as static_teams
+import unicodedata
 
+def norm(s):
+    return unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode().strip()
+
+SPURS_ID = 1610612759
+LIVE = {"Made Shot", "Missed Shot", "Rebound", "Turnover", "Foul", "Jump Ball"}
 COLS = ["pts_for", "pts_against",
         "f_fga", "a_fga", "f_fta", "a_fta",
         "f_oreb", "a_oreb", "f_tov", "a_tov"]
 DIFFS = {}
-SPURS_ID = 1610612759
-LIVE = {"Made Shot", "Missed Shot", "Rebound", "Turnover", "Foul", "Jump Ball"}
 DATA = Path("data")
 DATA.mkdir(exist_ok=True)
 
@@ -18,7 +23,14 @@ def fetch(kind, endpoint, game_id):
     path = DATA / f"{kind}_{game_id}.parquet"
     if path.exists():
         return pd.read_parquet(path)
-    df = endpoint(game_id=game_id, timeout=60).get_data_frames()[0]
+    for attempt in range(3):
+        try:
+            df = endpoint(game_id=game_id, timeout=60).get_data_frames()[0]
+            break
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(5 * (attempt + 1))
     df.to_parquet(path)
     time.sleep(1)
     return df
@@ -27,7 +39,7 @@ def seconds_left(clock):
     m, s = re.match(r"PT(\d+)M([\d.]+)S", clock).groups()
     return int(m) * 60 + float(s)
 
-def replay(pbp, starters, player_in):
+def replay(pbp, starters, player_in, team_id):
     stats = {}
     for period, rows in pbp.groupby("period"):
         on = set(starters[period])
@@ -55,15 +67,15 @@ def replay(pbp, starters, player_in):
             s[0] += prev - now
             s[1:] += [getattr(r, c) for c in COLS]
             prev = now
-            if r.actionType == "Substitution" and r.teamId == SPURS_ID:
+            if r.actionType == "Substitution" and r.teamId == team_id:
                 pending.append((r.personId, player_in(r.description)))
                 pending_time = now
         swap()
     return stats
 
-def mismatches(stats, spurs):
+def mismatches(stats, team_players):
     bad = []
-    for p in spurs.itertuples():
+    for p in team_players.itertuples():
         if not p.minutes:
             continue
         m, sec = map(int, p.minutes.split(":"))
@@ -74,35 +86,52 @@ def mismatches(stats, spurs):
             bad.append(f"{p.familyName} does not match box score")
     return bad
 
-def build_game(game_id):
+def build_game(game_id, team_id=SPURS_ID):
     pbp = fetch("pbp", playbyplayv3.PlayByPlayV3, game_id)
     box = fetch("box", boxscoretraditionalv3.BoxScoreTraditionalV3, game_id)
-    spurs = box[box["teamId"] == SPURS_ID]
-    names = dict(zip(spurs["familyName"], spurs["personId"]))
+    spurs = box[box["teamId"] == team_id]          # name kept for the "our team" rows
+    nick = static_teams.find_team_name_by_id(team_id)["nickname"].lower()
+    suffix = re.compile(r"\s+(Jr\.?|Sr\.?|II|III|IV|V)$")
+    names, ambiguous, first_names = {}, set(), {}
+    for p in spurs.itertuples():
+        fam_full = norm(p.familyName)
+        first = norm(p.firstName)
+        fams = {fam_full, suffix.sub("", fam_full)}
+        keys = set(fams)
+        for fam in fams:
+            for n in range(1, 5):
+                keys.add(f"{first[:n]}. {fam}")
+        for key in keys:
+            if key in names and names[key] != p.personId:
+                ambiguous.add(key)
+            names[key] = p.personId
+        first_names.setdefault(first, set()).add(p.personId)
+    for key in ambiguous:
+        del names[key]
+    # first name only as a last resort, and never over a last-name match
+    for first, ids in first_names.items():
+        if len(ids) == 1 and first not in names and first not in ambiguous:
+            names[first] = next(iter(ids))
     roster = set(spurs["personId"])
     played = set(spurs.loc[spurs["minutes"] != "", "personId"])
-
     def player_in(desc):
-        return names[desc.split("SUB: ")[1].split(" FOR ")[0]]
+        return names[norm(desc.split("SUB: ")[1].split(" FOR ")[0])]
 
+    # points from events (the running score column is unreliable)
     made = pbp["actionType"] == "Made Shot"
     ft = (pbp["actionType"] == "Free Throw") & ~pbp["description"].str.startswith("MISS")
     points = pbp["shotValue"].where(made, 0) + ft.astype(int)
-    ours = pbp["teamId"] == SPURS_ID
+    ours = pbp["teamId"] == team_id
     pbp["pts_for"] = points.where(ours, 0)
     pbp["pts_against"] = points.where(~ours, 0)
-    ft_made = ft
-    desc = pbp["description"].fillna("")
-    # team-level events (teamId 0) belong to the Spurs if the text says so
-    ours_ev = ours | ((pbp["teamId"] == 0) & desc.str.lower().str.startswith("spurs"))
 
+    # possession events
+    desc = pbp["description"].fillna("")
+    ours_ev = ours | ((pbp["teamId"] == 0) & desc.str.lower().str.startswith(nick))
     miss = (pbp["actionType"] == "Missed Shot") | (
-        (pbp["actionType"] == "Free Throw") & ~ft_made)
+        (pbp["actionType"] == "Free Throw") & ~ft)
     last_miss_ours = pd.Series(np.where(miss, ours, np.nan), index=pbp.index).ffill()
     reb = pbp["actionType"] == "Rebound"
-    prev_desc = desc.shift().fillna("")
-    dead_ball = prev_desc.str.startswith("MISS") & prev_desc.str.contains(
-        r"Free Throw (?:1 of 2|1 of 3|2 of 3)")
     prev_desc = desc.shift().fillna("")
     dead_ball = prev_desc.str.startswith("MISS") & prev_desc.str.contains(
         r"Free Throw (?:1 of 2|1 of 3|2 of 3)")
@@ -136,28 +165,28 @@ def build_game(game_id):
 
     # keep the combination that agrees with the box score
     best = None
-    for choice in product(*options):
-        stats = replay(pbp, dict(zip(periods, choice)), player_in)
+    for choice in islice(product(*options), 5000):
+        stats = replay(pbp, dict(zip(periods, choice)), player_in, team_id)
         bad = mismatches(stats, spurs)
         if best is None or len(bad) < len(best[1]):
             best = (stats, bad)
         if not bad:
             break
     stats, problems = best
-    if pbp["pts_for"].sum() != spurs["points"].sum():
-        problems.append("Spurs total points do not match")
-    if pbp["pts_against"].sum() != box.loc[box["teamId"] != SPURS_ID, "points"].sum():
-        problems.append("Opponent total points do not match")
 
-    last = dict(zip(spurs["personId"], spurs["familyName"]))
-    mine = box[box["teamId"] == SPURS_ID]
-    theirs = box[box["teamId"] != SPURS_ID]
+    mine = box[box["teamId"] == team_id]
+    theirs = box[box["teamId"] != team_id]
+    if pbp["pts_for"].sum() != mine["points"].sum():
+        problems.append("team points do not match")
+    if pbp["pts_against"].sum() != theirs["points"].sum():
+        problems.append("opponent points do not match")
+
     diffs = {}
     for name, col in [("fga", "fieldGoalsAttempted"), ("fta", "freeThrowsAttempted"),
                       ("oreb", "reboundsOffensive"), ("tov", "turnovers")]:
         diffs["f_" + name] = int(pbp["f_" + name].sum() - mine[col].sum())
         diffs["a_" + name] = int(pbp["a_" + name].sum() - theirs[col].sum())
-    DIFFS[game_id] = diffs
+    DIFFS[f"{game_id}_{team_id}"] = diffs
     for k in ["f_fga", "a_fga", "f_fta", "a_fta"]:
         if diffs[k] != 0:
             problems.append(f"{k} off by {diffs[k]}")
