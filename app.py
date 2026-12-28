@@ -107,9 +107,9 @@ with tab3:
             if len(s) >= 8:
                 rows.append({"Min possessions": mm, "Lineups": len(s),
                          "Rank correlation": round(s[x].rank().corr(s[y].rank()), 2)})
-       st.write("The same test at every threshold:")
-       st.dataframe(pd.DataFrame(rows), hide_index=True)
-       st.caption("A correlation near 0 means early ratings did not predict later ones (luck dominates). "
+        st.write("The same test at every threshold:")
+        st.dataframe(pd.DataFrame(rows), hide_index=True)
+        st.caption("A correlation near 0 means early ratings did not predict later ones (luck dominates). "
                "Above 0 means some lineups really do outperform. Try raising the minimum: "
                "the signal appears only among the most-used lineups.")
 
